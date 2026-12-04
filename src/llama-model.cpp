@@ -2007,6 +2007,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    if (per_layer_tok_embd_s) {
+        ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
+    }
+
     // inkling2: stack the projections that read the same input into one matrix per layer, so decode runs one
     // large mat-vec instead of up to five small ones (same type, rows are independent: a byte concatenation)
     if (arch == LLM_ARCH_INKLING2 && getenv("INKLING_NO_MERGE") == nullptr) {
