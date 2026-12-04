@@ -682,6 +682,8 @@ struct llama_model {
     struct ggml_tensor * per_layer_tok_embd   = nullptr;
     struct ggml_tensor * per_layer_tok_embd_s = nullptr;   // FP8 table: per-tensor scale applied after the gather
     float per_layer_tok_embd_scale            = 1.0f;    // value of per_layer_tok_embd_s, read after load
+    // qwen4exp: the hc mixer norms of the merged down|inject layers carry the 1/hc stream mean, see load_tensors
+    bool  hc_norm_prescaled                   = false;
 
     struct ggml_tensor * per_layer_model_proj = nullptr;
     struct ggml_tensor * per_layer_proj_norm  = nullptr;

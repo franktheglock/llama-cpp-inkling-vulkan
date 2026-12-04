@@ -10981,6 +10981,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    // qwen4exp decode matvec shapes
+    for (auto mk : std::vector<std::pair<int,int>>{{12288, 2048}, {2048, 4096}, {260, 8192}, {8192, 2048}, {512, 2048}, {8192, 256}}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk.first, 1, mk.second, {1, 1}, {1, 1}));
+    }
     for (int nb : {0, 1, 2, 4}) {
         test_cases.emplace_back(new test_inkling(11, 2304, 0, 1, nb*8 + 1));
         test_cases.emplace_back(new test_inkling(GGML_INKLING_MIX, 2304, 0, 1, nb*8 + 1));

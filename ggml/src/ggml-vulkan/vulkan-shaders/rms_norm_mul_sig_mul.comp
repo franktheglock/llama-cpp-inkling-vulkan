@@ -1,0 +1,37 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fused per-head RMSNorm * weight * sigmoid(z) for head_dim == 128 (wave32, 0 barriers, 0 LDS).
+// Replaces RMS_NORM(128, H) + MUL(w) + SIGMOID(z) + MUL.
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint x_off4;
+    uint w_off4;
+    uint z_off4;
+    uint d_off4;
+    float eps;
+};
+
+layout(binding = 0, std430) readonly  buffer X4 { vec4 data_x4[]; };
+layout(binding = 1, std430) readonly  buffer W4 { vec4 data_w4[]; };
+layout(binding = 2, std430) readonly  buffer Z4 { vec4 data_z4[]; };
+layout(binding = 3, std430) writeonly buffer D4 { vec4 data_d4[]; };
+
+void main() {
+    const uint head = gl_WorkGroupID.x;
+    const uint lane = gl_LocalInvocationID.x; // 0..31 (forced wave32)
+
+    const uint idx = head * 32u + lane;
+    const vec4 xv = data_x4[x_off4 + idx];
+    const float ss = subgroupAdd(dot(xv, xv));
+    const float inv = inversesqrt(ss * (1.0f / 128.0f) + eps);
+
+    const vec4 wv = data_w4[w_off4 + lane];
+    const vec4 zv = data_z4[z_off4 + idx];
+
+    data_d4[d_off4 + idx] = (xv * (inv * wv)) / (vec4(1.0f) + exp(-zv));
+}

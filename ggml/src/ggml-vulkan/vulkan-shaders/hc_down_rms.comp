@@ -1,0 +1,189 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#include "types.glsl"
+
+// Fused hc mixer input (wave32, coalesced 32-bit Q8_0 pair loader):
+//   xn[e, s] = x[e, s] * rsqrt(mean_e(x[:, s]^2) + eps) * wn[e, s]
+//   dst[r]   = W[r, :] . xn                                  (W q8_0, K = hc * n_embd = 8192)
+//
+// 256 threads (8 wave32s) loop over the 4 streams (s = 0..3): in each stream iteration,
+// all 256 threads cooperatively cover all 2048 elements (8 elements/thread = 32 pairs = 1 stream)
+// with coalesced vec4 loads of x/wn and coalesced 32-bit loads of W.
+// Workgroups 0..3 (one per stream) write the normalized state directly from registers.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint ROWS = 2;
+
+layout(push_constant) uniform parameter
+{
+    uint m;
+    uint n_embd;
+    uint nbx1; uint nbx2;     // x: stream / token stride (elements)
+    uint nbn1;                // wn: stream stride
+    uint nbd1;                // dst: token stride
+    uint x_offset;
+    uint n_offset;
+    uint d_offset;
+    uint w_offset;            // in uint32_t (w_offset_bytes / 4)
+    float eps;
+    uint nbo1; uint nbo2;     // normalized state out: stream / token stride
+    uint o_offset;
+};
+
+layout(binding = 0, std430) readonly  buffer A32 { uint32_t data_a32[]; };
+layout(binding = 1, std430) readonly  buffer X   { float    data_x[];   };
+layout(binding = 1, std430) readonly  buffer XV4 { vec4     data_x4[];  };
+layout(binding = 2, std430) readonly  buffer N   { float    data_n[];   };
+layout(binding = 2, std430) readonly  buffer NV4 { vec4     data_n4[];  };
+layout(binding = 3, std430) writeonly buffer D   { float    data_d[];   };
+layout(binding = 4, std430) writeonly buffer O   { float    data_o[];   };
+layout(binding = 4, std430) writeonly buffer OV4 { vec4     data_o4[];  };
+
+const uint HC      = 4u;
+const uint N_PAIRS = 128u;          // K = 8192 -> 128 pairs
+const uint ROW_U32 = N_PAIRS * 17u; // 2176 uint32_t per row
+const uint MAX_SG  = 8u;
+
+shared vec4  s_ss[MAX_SG];
+shared float s_dot[ROWS][MAX_SG];
+
+void main() {
+    const uint tid  = gl_LocalInvocationID.x;  // 0..255
+    const uint it   = gl_WorkGroupID.y;
+    const uint r0   = gl_WorkGroupID.x * ROWS;
+
+    const uint sg_id     = gl_SubgroupID;           // 0..7 (forced wave32)
+    const uint lane      = gl_SubgroupInvocationID; // 0..31
+    const uint l         = lane & 7u;               // 0..7 within pair
+    const uint base_lane = lane & ~7u;
+    const uint next_lane = base_lane | ((l + 1u) & 7u);
+    const uint d_lane    = base_lane | (l & 4u);
+
+    const uint pi_in_stream = tid >> 3u; // 0..31 (32 pairs = 2048 elements = 1 stream)
+    const uint ie = tid * 8u;            // 0, 8, ..., 2040 within stream
+
+    const bool x_v4 = ((x_offset | nbx1 | nbx2) & 3u) == 0u;
+    const bool n_v4 = ((n_offset | nbn1) & 3u) == 0u;
+
+    float acc_s[ROWS][HC];
+    vec4 ss_v = vec4(0.0f);
+    vec4 save_xw0 = vec4(0.0f);
+    vec4 save_xw1 = vec4(0.0f);
+
+    [[unroll]] for (uint s = 0u; s < HC; ++s) {
+        const uint xb = x_offset + ie + s * nbx1 + it * nbx2;
+        const uint nb = n_offset + ie + s * nbn1;
+
+        vec4 x0, x1, n0, n1;
+        if (x_v4) {
+            x0 = data_x4[xb >> 2u];
+            x1 = data_x4[(xb >> 2u) + 1u];
+        } else {
+            x0 = vec4(data_x[xb + 0u], data_x[xb + 1u], data_x[xb + 2u], data_x[xb + 3u]);
+            x1 = vec4(data_x[xb + 4u], data_x[xb + 5u], data_x[xb + 6u], data_x[xb + 7u]);
+        }
+        if (n_v4) {
+            n0 = data_n4[nb >> 2u];
+            n1 = data_n4[(nb >> 2u) + 1u];
+        } else {
+            n0 = vec4(data_n[nb + 0u], data_n[nb + 1u], data_n[nb + 2u], data_n[nb + 3u]);
+            n1 = vec4(data_n[nb + 4u], data_n[nb + 5u], data_n[nb + 6u], data_n[nb + 7u]);
+        }
+
+        ss_v[s] = subgroupAdd(dot(x0, x0) + dot(x1, x1));
+
+        const vec4 xw0 = x0 * n0;
+        const vec4 xw1 = x1 * n1;
+        if (gl_WorkGroupID.x == s) {
+            save_xw0 = xw0;
+            save_xw1 = xw1;
+        }
+
+        const uint pi = s * 32u + pi_in_stream;
+        uint v0[ROWS], v1[ROWS], v2[ROWS];
+        [[unroll]] for (uint n = 0u; n < ROWS; ++n) {
+            const uint row = min(r0 + n, m - 1u);
+            const uint a_base = w_offset + row * ROW_U32 + pi * 17u;
+            v0[n] = data_a32[a_base + l * 2u];
+            v1[n] = data_a32[a_base + l * 2u + 1u];
+            v2[n] = (l == 7u) ? data_a32[a_base + 16u] : 0u;
+        }
+        [[unroll]] for (uint n = 0u; n < ROWS; ++n) {
+            const uint next_v0 = subgroupShuffle(v0[n], next_lane);
+            const uint d_word  = subgroupShuffle(v0[n], d_lane);
+
+            const uint q0 = (l < 4u) ? ((v0[n] >> 16u) | (v1[n] << 16u)) : v1[n];
+            const uint q1 = (l < 4u) ? ((v1[n] >> 16u) | (next_v0 << 16u)) : ((l == 7u) ? v2[n] : next_v0);
+            const float d = (l < 4u) ? unpackHalf2x16(d_word).x : unpackHalf2x16(d_word).y;
+
+            const vec4 fq0 = vec4(unpack8(int32_t(q0)));
+            const vec4 fq1 = vec4(unpack8(int32_t(q1)));
+            acc_s[n][s] = (dot(xw0, fq0) + dot(xw1, fq1)) * d;
+        }
+    }
+
+    if (lane == 0u) {
+        s_ss[sg_id] = ss_v;
+    }
+    barrier();
+
+    vec4 tot = vec4(0.0f);
+    [[unroll]] for (uint i = 0u; i < MAX_SG; ++i) {
+        tot += s_ss[i];
+    }
+    const vec4 rs = inversesqrt(tot / float(n_embd) + vec4(eps));
+
+    // Workgroups 0..3 write the 4 normalized streams directly from registers (zero extra reads!)
+    if (gl_WorkGroupID.x < HC) {
+        const uint s = gl_WorkGroupID.x;
+        const float rso = rs[s];
+        const vec4 o0 = save_xw0 * rso;
+        const vec4 o1 = save_xw1 * rso;
+        const uint ob = o_offset + ie + s * nbo1 + it * nbo2;
+        if (((o_offset | nbo1 | nbo2) & 3u) == 0u) {
+            data_o4[ob >> 2u]      = o0;
+            data_o4[(ob >> 2u) + 1u] = o1;
+        } else {
+            data_o[ob + 0u] = o0.x;
+            data_o[ob + 1u] = o0.y;
+            data_o[ob + 2u] = o0.z;
+            data_o[ob + 3u] = o0.w;
+            data_o[ob + 4u] = o1.x;
+            data_o[ob + 5u] = o1.y;
+            data_o[ob + 6u] = o1.z;
+            data_o[ob + 7u] = o1.w;
+        }
+    }
+
+    [[unroll]] for (uint n = 0u; n < ROWS; ++n) {
+        const float sum_row =
+            fma(acc_s[n][0], rs.x,
+            fma(acc_s[n][1], rs.y,
+            fma(acc_s[n][2], rs.z, acc_s[n][3] * rs.w)));
+        const float r = subgroupAdd(sum_row);
+        if (lane == 0u) {
+            s_dot[n][sg_id] = r;
+        }
+    }
+    barrier();
+
+    if (tid == 0u) {
+        [[unroll]] for (uint n = 0u; n < ROWS; ++n) {
+            const uint row = r0 + n;
+            if (row < m) {
+                float sum = 0.0f;
+                [[unroll]] for (uint i = 0u; i < MAX_SG; ++i) {
+                    sum += s_dot[n][i];
+                }
+                data_d[d_offset + row + it * nbd1] = sum;
+            }
+        }
+    }
+}

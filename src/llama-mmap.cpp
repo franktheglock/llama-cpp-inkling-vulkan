@@ -820,6 +820,62 @@ const bool llama_mlock::SUPPORTED = true;
 const bool llama_mlock::SUPPORTED = false;
 #endif
 
+void llama_prefetch(llama_memory_ranges mr) {
+#if defined(__linux__) || defined(__APPLE__)
+    if (mr.empty()) {
+        return;
+    }
+
+    static const long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0) {
+        return;
+    }
+
+    const size_t page = (size_t) page_size;
+    std::sort(mr.begin(), mr.end(), [](const llama_memory_range & a, const llama_memory_range & b) {
+        return (uintptr_t) a.addr < (uintptr_t) b.addr;
+    });
+
+    // merge into page-aligned runs so each run is a single madvise
+    uintptr_t begin = 0, end = 0;
+    size_t n_ranges = 0;
+    for (const auto & range : mr) {
+        if (!range.addr || range.size == 0) {
+            continue;
+        }
+        const uintptr_t pointer = (uintptr_t) range.addr;
+        const uintptr_t first = pointer / page * page;
+        const uintptr_t last = (pointer + range.size + page - 1) / page * page;
+        if (end && first > end) {
+            mr[n_ranges++] = { (const void *) begin, end - begin };
+            end = 0;
+        }
+        if (!end) {
+            begin = first;
+        }
+        end = std::max(end, last);
+    }
+    if (end) {
+        mr[n_ranges++] = { (const void *) begin, end - begin };
+    }
+    mr.resize(n_ranges);
+
+    // WILLNEED queues the reads asynchronously, so they run concurrently instead of one page fault at a time
+    for (const auto & range : mr) {
+        if (posix_madvise(const_cast<void *>(range.addr), range.size, POSIX_MADV_WILLNEED) != 0) {
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                LLAMA_LOG_WARN("llama_prefetch: posix_madvise(.., POSIX_MADV_WILLNEED) failed: %s\n", strerror(errno));
+            }
+            return;
+        }
+    }
+#else
+    GGML_UNUSED(mr);
+#endif
+}
+
 size_t llama_path_max() {
     return PATH_MAX;
 }

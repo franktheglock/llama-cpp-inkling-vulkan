@@ -1,0 +1,125 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#include "types.glsl"
+
+// Fused hc mixer up + pre (wave32, coalesced 32-bit Q8_0 pair loader):
+//   g[s*n_embd + e] = W_up[s*n_embd + e, :] . silu(lo)        (W_up q8_0, K = 256)
+//   dst[e]          = scale * sum_s xn[e, s] * sigmoid(g[s*n_embd + e])
+//
+// 8 wave32s per workgroup (256 threads), 1 wave32 per output element e (E_PER_WG = 8).
+// Each thread computes 1 silu(lo) into s_lo[256] (8x fewer exp() than computing per-lane),
+// then issues 2 streams' weight loads in parallel to maximize GDDR6 MLP.
+
+layout(constant_id = 0) const uint NORM = 0;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n_embd;
+    uint n_tokens;
+    uint nbx1; uint nbx2;
+    uint nbl1;
+    uint nbd1;
+    uint x_offset;
+    uint l_offset;
+    uint d_offset;
+    uint w_offset;   // in uint32_t (w_offset_bytes / 4)
+    float scale;
+    uint nbn1;
+    uint n_offset;
+    float eps;
+};
+
+layout(binding = 0, std430) readonly  buffer A32 { uint32_t data_a32[]; };
+layout(binding = 1, std430) readonly  buffer L   { float    data_l[];   };
+layout(binding = 2, std430) readonly  buffer X   { float    data_x[];   };
+layout(binding = 3, std430) writeonly buffer D   { float    data_d[];   };
+layout(binding = 4, std430) readonly  buffer N   { float    data_n[];   };
+
+const uint HC = 4u;
+const uint K = 256u;
+const uint ROW_U32 = 68u; // 4 pairs * 17 uint32_t = 272 bytes
+const uint E_PER_WG = 8u;
+
+shared float s_lo[K];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint it  = gl_WorkGroupID.y;
+    const uint e0  = gl_WorkGroupID.x * E_PER_WG;
+
+    {
+        const float l = data_l[l_offset + it * nbl1 + tid];
+        s_lo[tid] = l / (1.0f + exp(-l));
+    }
+    barrier();
+
+    const uint sg_id = gl_SubgroupID;          // 0..7 (forced wave32)
+    const uint lane  = gl_SubgroupInvocationID;// 0..31
+    const uint e     = e0 + sg_id;
+
+    const uint pi        = lane >> 3u;         // 0..3 (pair index)
+    const uint l         = lane & 7u;          // 0..7 (lane in pair)
+    const uint base_lane = lane & ~7u;
+    const uint next_lane = base_lane | ((l + 1u) & 7u);
+    const uint d_lane    = base_lane | (l & 4u);
+
+    const uint lb = lane * 8u;
+    const vec4 lo0 = vec4(s_lo[lb + 0u], s_lo[lb + 1u], s_lo[lb + 2u], s_lo[lb + 3u]);
+    const vec4 lo1 = vec4(s_lo[lb + 4u], s_lo[lb + 5u], s_lo[lb + 6u], s_lo[lb + 7u]);
+
+    float xv_s = 0.0f;
+    if (lane < HC) {
+        xv_s = data_x[x_offset + e + lane * nbx1 + it * nbx2];
+    }
+
+    float r = 0.0f;
+    [[unroll]] for (uint s = 0u; s < HC; s += 2u) {
+        const uint a0 = w_offset + ((s + 0u) * n_embd + e) * ROW_U32 + pi * 17u;
+        const uint a1 = w_offset + ((s + 1u) * n_embd + e) * ROW_U32 + pi * 17u;
+
+        const uint v00 = data_a32[a0 + l * 2u];
+        const uint v01 = data_a32[a0 + l * 2u + 1u];
+        const uint v02 = (l == 7u) ? data_a32[a0 + 16u] : 0u;
+
+        const uint v10 = data_a32[a1 + l * 2u];
+        const uint v11 = data_a32[a1 + l * 2u + 1u];
+        const uint v12 = (l == 7u) ? data_a32[a1 + 16u] : 0u;
+
+        {
+            const uint next_v0 = subgroupShuffle(v00, next_lane);
+            const uint d_word  = subgroupShuffle(v00, d_lane);
+            const uint q0 = (l < 4u) ? ((v00 >> 16u) | (v01 << 16u)) : v01;
+            const uint q1 = (l < 4u) ? ((v01 >> 16u) | (next_v0 << 16u)) : ((l == 7u) ? v02 : next_v0);
+            const float d = (l < 4u) ? unpackHalf2x16(d_word).x : unpackHalf2x16(d_word).y;
+            const float g = subgroupAdd((dot(lo0, vec4(unpack8(int32_t(q0)))) + dot(lo1, vec4(unpack8(int32_t(q1))))) * d);
+            const float xs = subgroupShuffle(xv_s, s + 0u);
+            if (lane == 0u) {
+                r += xs / (1.0f + exp(-g));
+            }
+        }
+        {
+            const uint next_v0 = subgroupShuffle(v10, next_lane);
+            const uint d_word  = subgroupShuffle(v10, d_lane);
+            const uint q0 = (l < 4u) ? ((v10 >> 16u) | (v11 << 16u)) : v11;
+            const uint q1 = (l < 4u) ? ((v11 >> 16u) | (next_v0 << 16u)) : ((l == 7u) ? v12 : next_v0);
+            const float d = (l < 4u) ? unpackHalf2x16(d_word).x : unpackHalf2x16(d_word).y;
+            const float g = subgroupAdd((dot(lo0, vec4(unpack8(int32_t(q0)))) + dot(lo1, vec4(unpack8(int32_t(q1))))) * d);
+            const float xs = subgroupShuffle(xv_s, s + 1u);
+            if (lane == 0u) {
+                r += xs / (1.0f + exp(-g));
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        data_d[d_offset + e + it * nbd1] = scale * r;
+    }
+}

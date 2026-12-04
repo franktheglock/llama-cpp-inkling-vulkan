@@ -23,6 +23,9 @@
 #define A_TYPE mat2x4
 #else
 #define A_TYPE float
+#ifndef A_TYPEV4
+#define A_TYPEV4 vec4
+#endif
 #endif
 #endif
 

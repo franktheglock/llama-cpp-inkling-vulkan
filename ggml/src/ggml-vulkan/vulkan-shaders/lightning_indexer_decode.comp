@@ -1,0 +1,76 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Single-token decode fast path for lightning_indexer (n_tokens == 1, HEAD_SIZE == 128).
+// One wave32 (32 lanes) scores one key across all heads: each lane owns 4 elements of the
+// 128-dim head, loads k once (coalesced 128-bit/64-bit), loops over heads with subgroupAdd.
+// Zero shared memory, zero barriers, full CU occupancy across n_kv keys.
+
+layout(constant_id = 0) const uint K_IS_F16 = 0;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer QBuf    { float     q[];       };
+layout(binding = 1) readonly buffer KBufF16 { float16_t k_f16[];   };
+layout(binding = 1) readonly buffer KBufF32 { float     k_f32[];   };
+layout(binding = 2) readonly buffer WBuf    { float     weights[]; };
+layout(binding = 3) readonly buffer MBuf    { float16_t mask[];    };
+layout(binding = 4) writeonly buffer DstBuf { float     dst[];     };
+
+layout(push_constant) uniform PushConstants {
+    uint n_kv;
+    uint n_heads;
+    uint n_tokens;
+    uint n_masks;
+    uint q_nb1;
+    uint q_nb2;
+    uint q_nb3;
+    uint k_nb2;
+    uint k_nb3;
+    uint w_nb1;
+    uint w_nb3;
+    uint m_nb1;
+    uint m_nb3;
+    uint d_nb1;
+    uint d_nb3;
+};
+
+void main() {
+    const uint ik   = gl_WorkGroupID.x;
+    const uint s    = gl_WorkGroupID.z;
+    const uint lane = gl_LocalInvocationID.x;
+
+    if (ik >= n_kv) {
+        return;
+    }
+
+    const uint ke = ik * k_nb2 + s * k_nb3 + lane * 4u;
+    vec4 kv;
+    if (K_IS_F16 != 0u) {
+        kv = vec4(float(k_f16[ke]), float(k_f16[ke + 1u]), float(k_f16[ke + 2u]), float(k_f16[ke + 3u]));
+    } else {
+        kv = vec4(k_f32[ke], k_f32[ke + 1u], k_f32[ke + 2u], k_f32[ke + 3u]);
+    }
+
+    float score = 0.0f;
+    const uint qs_base = s * q_nb3 + lane * 4u;
+    const uint ws_base = s * w_nb3;
+
+    for (uint h = 0u; h < n_heads; ++h) {
+        const uint qb = h * q_nb1 + qs_base;
+        const vec4 qv = vec4(q[qb], q[qb + 1u], q[qb + 2u], q[qb + 3u]);
+        const float qk = subgroupAdd(dot(kv, qv));
+        if (lane == 0u) {
+            score = fma(max(qk, 0.0f), weights[h + ws_base], score);
+        }
+    }
+
+    if (lane == 0u) {
+        dst[ik + s * d_nb3] = score + float(mask[ik + (s % n_masks) * m_nb3]);
+    }
+}

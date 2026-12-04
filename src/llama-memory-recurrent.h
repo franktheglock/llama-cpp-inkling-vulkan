@@ -206,6 +206,9 @@ public:
     // in the current ubatch, or 0 if none. Used by can_reuse() and the graph builder.
     uint32_t get_replay_len() const;
 
+    // every state of the ubatch is read from its own cell, so the gather can be skipped
+    bool get_rs_in_place() const;
+
     // DRC phase 2: mark the pending replay as consumed. Called exactly once per decode, after the
     // graph has been built (every GDN layer reads get_replay_len() during build). Mirrors
     // s_copy_idx()'s consume-and-clear of rs_idx: without it the first partial rejection latches a

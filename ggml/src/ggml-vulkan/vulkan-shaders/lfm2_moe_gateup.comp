@@ -3,8 +3,12 @@
 // Fused MoE gate + up projection + SwiGLU for single-token decode:
 //   d[e][r] = silu(dot(gate[ids[e]][r], x)) * dot(up[ids[e]][r], x)
 // Replaces two MUL_MAT_ID dispatches and the GLU dispatch that joins them.
+// Optimized for wave32: shared vec4 x loads & smin sums across gate & up,
+// 32-bit coalesced loads for both Q4_K and Q5_K (including scales and qh),
+// and sequential gate->up evaluation to minimize VGPR count for max RDNA2 occupancy.
 
 #extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
@@ -20,108 +24,159 @@ layout (push_constant) uniform parameter
 } p;
 
 #ifdef GATE_Q5
-#define GATE_T   block_q5_K
-#define GATE_T16 block_q5_K_packed16
 #define GATE_T32 block_q5_K_packed32
 #else
-#define GATE_T   block_q4_K
-#define GATE_T16 block_q4_K_packed16
 #define GATE_T32 block_q4_K_packed32
 #endif
 
 #ifdef UP_Q5
-#define UP_T   block_q5_K
-#define UP_T16 block_q5_K_packed16
 #define UP_T32 block_q5_K_packed32
 #else
-#define UP_T   block_q4_K
-#define UP_T16 block_q4_K_packed16
 #define UP_T32 block_q4_K_packed32
 #endif
 
-layout (binding = 0) readonly buffer G   {GATE_T   data_g[];};
-layout (binding = 0) readonly buffer G16 {GATE_T16 data_g16[];};
-layout (binding = 0) readonly buffer G32 {GATE_T32 data_g32[];};
-layout (binding = 1) readonly buffer U   {UP_T   data_u[];};
-layout (binding = 1) readonly buffer U16 {UP_T16 data_u16[];};
-layout (binding = 1) readonly buffer U32 {UP_T32 data_u32[];};
-layout (binding = 2) readonly buffer X   {float data_x[];};
-layout (binding = 2) readonly buffer XV2 {vec2 data_x_v2[];};
-layout (binding = 2) readonly buffer XV4 {vec4 data_x_v4[];};
-layout (binding = 3) readonly buffer IDS {int data_ids[];};
-layout (binding = 4) writeonly buffer D  {float data_d[];};
-
-#define LFM2_X4(i) data_x_v4[(i) / 4]
-#define LFM2_X2(i) data_x_v2[(i) / 2]
-
-#define KQ_NAME dot_gate
-#define KQ_A    data_g
-#define KQ_A16  data_g16
-#define KQ_A32  data_g32
-#ifdef GATE_Q5
-#define KQ_Q5
-#endif
-#include "lfm2_kq_dot.glsl"
-#undef KQ_NAME
-#undef KQ_A
-#undef KQ_A16
-#undef KQ_A32
-#undef KQ_Q5
-
-#define KQ_NAME dot_up
-#define KQ_A    data_u
-#define KQ_A16  data_u16
-#define KQ_A32  data_u32
-#ifdef UP_Q5
-#define KQ_Q5
-#endif
-#include "lfm2_kq_dot.glsl"
-#undef KQ_NAME
-#undef KQ_A
-#undef KQ_A16
-#undef KQ_A32
-#undef KQ_Q5
+layout (binding = 0) readonly buffer G32 { GATE_T32 data_g32[]; };
+layout (binding = 1) readonly buffer U32 { UP_T32   data_u32[]; };
+layout (binding = 2) readonly buffer XV4 { vec4     data_x_v4[]; };
+layout (binding = 3) readonly buffer IDS { int      data_ids[]; };
+layout (binding = 4) writeonly buffer D  { float    data_d[]; };
 
 layout (local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 layout (constant_id = 0) const uint BLOCK_SIZE = 32;
-layout (constant_id = 1) const uint NUM_ROWS = 2;
+layout (constant_id = 1) const uint NUM_ROWS = 1;
+
+float eval_kq_block(
+    const vec2 dm, const uint sc_u0, const uint sc_u1, const uint sc_u2,
+    const uint qs0_lo4, const uint qs0_hi4, const uint qs64_lo4, const uint qs64_hi4,
+    const vec4 by10, const vec4 by132, const vec4 by20, const vec4 by232,
+    const vec4 bx_sum, const uint v_im)
+{
+    const uint shift = v_im * 16u;
+    const uint scale0_u32 = (sc_u0 >> shift) & 0xFFFFu;
+    const uint scale4_u32 = (sc_u1 >> shift) & 0xFFFFu;
+    const uint scale8_u32 = (sc_u2 >> shift) & 0xFFFFu;
+
+    const uint scale_0_4_l = (scale4_u32 << 16u) | scale0_u32;
+    const uint scale_0_4_h = (scale_0_4_l & 0xC0C0C0C0u) >> 2u;
+    const vec4 sc_l = vec4(unpack8(scale_0_4_l & 0x3F3F3F3Fu));
+    const vec4 sc_8 = vec4(unpack8((((scale8_u32 << 12u) | scale8_u32) & 0x0F0F0F0Fu) | scale_0_4_h));
+
+    const float sx = dot(by10,  vec4(unpack8(qs0_lo4)));
+    const float sy = dot(by132, vec4(unpack8(qs0_hi4)));
+    const float sz = dot(by20,  vec4(unpack8(qs64_lo4)));
+    const float sw = dot(by232, vec4(unpack8(qs64_hi4)));
+
+    const float smin =
+        fma(bx_sum.x, sc_l.z,
+        fma(bx_sum.y, sc_l.w,
+        fma(bx_sum.z, sc_8.z, bx_sum.w * sc_8.w)));
+
+    return fma(dm.x, fma(sx, sc_l.x, fma(sy, sc_l.y, fma(sz, sc_8.x, sw * sc_8.y))), -dm.y * smin);
+}
 
 void main() {
     const uint slot = gl_WorkGroupID.y;
     const uint expert = uint(data_ids[slot]);
     const uint first_row = NUM_ROWS * gl_WorkGroupID.x;
-    const uint nb = p.ncols / 256;
+    const uint nb = p.ncols >> 8u;
 
-    const uint tid = gl_LocalInvocationID.x;
-    const uint itid = tid % 16;
-    const uint ix = tid / 16;
-    const uint it_size = gl_WorkGroupSize.x / 16;
+    const uint tid     = gl_LocalInvocationID.x;
+    const uint itid    = tid & 15u;
+    const uint ix      = tid >> 4u;
+    const uint it_size = gl_WorkGroupSize.x >> 4u;
+
+    const uint v_im  = itid >> 3u;
+    const uint j8    = itid & 7u;
+    const uint q_idx = 8u * v_im + j8;
 
     float tg[NUM_ROWS];
     float tu[NUM_ROWS];
+    [[unroll]] for (uint n = 0u; n < NUM_ROWS; ++n) {
+        tg[n] = 0.0f;
+        tu[n] = 0.0f;
+    }
 
-    [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
-        tg[n] = 0.0;
-        tu[n] = 0.0;
-        const uint row = min(first_row + n, p.nrows - 1);
-        const uint ib0 = expert * p.blocks_per_expert + row * nb;
-        for (uint i = ix; i < nb; i += it_size) {
-            tg[n] += dot_gate(ib0 + i, i * 256, itid);
-            tu[n] += dot_up(ib0 + i, i * 256, itid);
+    for (uint i = ix; i < nb; i += it_size) {
+        const uint y1_idx4 = i * 64u + 16u * v_im + j8;
+        const vec4 by10  = data_x_v4[y1_idx4];
+        const vec4 by132 = data_x_v4[y1_idx4 + 8u];
+        const vec4 by20  = data_x_v4[y1_idx4 + 32u];
+        const vec4 by232 = data_x_v4[y1_idx4 + 40u];
+
+        const vec4 bx_sum = vec4(
+            by10.x  + by10.y  + by10.z  + by10.w,
+            by132.x + by132.y + by132.z + by132.w,
+            by20.x  + by20.y  + by20.z  + by20.w,
+            by232.x + by232.y + by232.z + by232.w);
+
+        [[unroll]] for (uint n = 0u; n < NUM_ROWS; ++n) {
+            const uint row = min(first_row + n, p.nrows - 1u);
+            const uint ib  = expert * p.blocks_per_expert + row * nb + i;
+
+            // Issue both gate and up weight loads before evaluating either so GDDR6 latency overlaps
+            const vec2 g_dm   = vec2(data_g32[ib].dm);
+            const uint g_sc0  = data_g32[ib].scales[0];
+            const uint g_sc1  = data_g32[ib].scales[1];
+            const uint g_sc2  = data_g32[ib].scales[2];
+            const uint g_qs0  = data_g32[ib].qs[q_idx];
+            const uint g_qs64 = data_g32[ib].qs[q_idx + 16u];
+#ifdef GATE_Q5
+            const uint g_qh   = data_g32[ib].qh[j8] >> (2u * v_im);
+#endif
+
+            const vec2 u_dm   = vec2(data_u32[ib].dm);
+            const uint u_sc0  = data_u32[ib].scales[0];
+            const uint u_sc1  = data_u32[ib].scales[1];
+            const uint u_sc2  = data_u32[ib].scales[2];
+            const uint u_qs0  = data_u32[ib].qs[q_idx];
+            const uint u_qs64 = data_u32[ib].qs[q_idx + 16u];
+#ifdef UP_Q5
+            const uint u_qh   = data_u32[ib].qh[j8] >> (2u * v_im);
+#endif
+
+            {
+#ifdef GATE_Q5
+                const uint g_lo0  = ( g_qs0        & 0x0F0F0F0Fu) | ((g_qh & 0x01010101u) << 4u);
+                const uint g_hi0  = ((g_qs0  >> 4) & 0x0F0F0F0Fu) | ((g_qh & 0x02020202u) << 3u);
+                const uint g_lo64 = ( g_qs64       & 0x0F0F0F0Fu) | ( g_qh & 0x10101010u);
+                const uint g_hi64 = ((g_qs64 >> 4) & 0x0F0F0F0Fu) | ((g_qh & 0x20202020u) >> 1u);
+#else
+                const uint g_lo0  =  g_qs0        & 0x0F0F0F0Fu;
+                const uint g_hi0  = (g_qs0  >> 4) & 0x0F0F0F0Fu;
+                const uint g_lo64 =  g_qs64       & 0x0F0F0F0Fu;
+                const uint g_hi64 = (g_qs64 >> 4) & 0x0F0F0F0Fu;
+#endif
+                tg[n] += eval_kq_block(g_dm, g_sc0, g_sc1, g_sc2, g_lo0, g_hi0, g_lo64, g_hi64, by10, by132, by20, by232, bx_sum, v_im);
+            }
+
+            {
+#ifdef UP_Q5
+                const uint u_lo0  = ( u_qs0        & 0x0F0F0F0Fu) | ((u_qh & 0x01010101u) << 4u);
+                const uint u_hi0  = ((u_qs0  >> 4) & 0x0F0F0F0Fu) | ((u_qh & 0x02020202u) << 3u);
+                const uint u_lo64 = ( u_qs64       & 0x0F0F0F0Fu) | ( u_qh & 0x10101010u);
+                const uint u_hi64 = ((u_qs64 >> 4) & 0x0F0F0F0Fu) | ((u_qh & 0x20202020u) >> 1u);
+#else
+                const uint u_lo0  =  u_qs0        & 0x0F0F0F0Fu;
+                const uint u_hi0  = (u_qs0  >> 4) & 0x0F0F0F0Fu;
+                const uint u_lo64 =  u_qs64       & 0x0F0F0F0Fu;
+                const uint u_hi64 = (u_qs64 >> 4) & 0x0F0F0F0Fu;
+#endif
+                tu[n] += eval_kq_block(u_dm, u_sc0, u_sc1, u_sc2, u_lo0, u_hi0, u_lo64, u_hi64, by10, by132, by20, by232, bx_sum, v_im);
+            }
         }
     }
 
-    [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+    [[unroll]] for (uint n = 0u; n < NUM_ROWS; ++n) {
         tg[n] = subgroupAdd(tg[n]);
         tu[n] = subgroupAdd(tu[n]);
     }
 
-    if (tid == 0) {
-        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+    if (tid == 0u) {
+        [[unroll]] for (uint n = 0u; n < NUM_ROWS; ++n) {
             const uint row = first_row + n;
             if (row < p.nrows) {
-                data_d[slot * p.d_stride + row] = tg[n] / (1.0 + exp(-tg[n])) * tu[n];
+                data_d[slot * p.d_stride + row] = (tg[n] / (1.0f + exp(-tg[n]))) * tu[n];
             }
         }
     }

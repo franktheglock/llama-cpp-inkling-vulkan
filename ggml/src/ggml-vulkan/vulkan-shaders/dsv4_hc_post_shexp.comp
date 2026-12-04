@@ -1,0 +1,107 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fused MoE shared-expert gate + residual add + DSV4_HC_POST (single-token decode, n_embd == 2048, hc == 4):
+//   HAS_GATE_MM == 1: g = sigmoid(dot(w_gate, hc_mixed))
+//   HAS_GATE_MM == 0: g = sigmoid(gate_scalar[0])
+//   ffn_out   = moe_out + shexp_out * g
+//   post[s]   = gate_scale_out * sigmoid(gate_scale_in * inject[s])
+//   dst[e, s] = ffn_out[e] * post[s] + residual[e, s]
+// Single workgroup of 256 threads (8 wave32s), 8 floats (2 vec4) per thread, 1 barrier.
+// All inputs are read into registers/LDS before the barrier so dst may overlap any input safely.
+
+layout(constant_id = 0) const uint HAS_GATE_MM = 1;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint moe_off4;
+    uint shexp_off4;
+    uint r_off4;
+    uint p_off;
+    uint wg_off;     // vec4 offset if HAS_GATE_MM==1, float offset if HAS_GATE_MM==0
+    uint hm_off4;
+    uint d_off4;
+    uint r_nb1_4;
+    uint d_nb1_4;
+    float gate_scale_in;
+    float gate_scale_out;
+};
+
+layout(binding = 0, std430) readonly  buffer MOE   { vec4  data_moe4[];   };
+layout(binding = 1, std430) readonly  buffer SHEXP { vec4  data_shexp4[]; };
+layout(binding = 2, std430) readonly  buffer RESID { vec4  data_r4[];     };
+layout(binding = 3, std430) readonly  buffer POST  { float data_p[];      };
+layout(binding = 4, std430) readonly  buffer WGATE { vec4  data_wg4[];    };
+layout(binding = 4, std430) readonly  buffer GVAL  { float data_gval[];   };
+layout(binding = 5, std430) readonly  buffer HMIX  { vec4  data_hm4[];    };
+layout(binding = 6, std430) writeonly buffer DST   { vec4  data_d4[];     };
+
+const uint HC = 4u;
+const uint MAX_SG = 8u;
+
+shared float s_dot[MAX_SG];
+shared float post_s[HC];
+
+void main() {
+    const uint tid   = gl_LocalInvocationID.x;  // 0..255
+    const uint sg_id = gl_SubgroupID;           // 0..7 (forced wave32)
+    const uint lane  = gl_SubgroupInvocationID; // 0..31
+
+    const uint i4 = tid * 2u; // 2 vec4 = 8 floats per thread -> 2048 floats total
+
+    // Load ALL inputs before the barrier so dst overlapping any input is 100% race-free
+    if (HAS_GATE_MM != 0u) {
+        const vec4 wg0 = data_wg4[wg_off + i4];
+        const vec4 wg1 = data_wg4[wg_off + i4 + 1u];
+        const vec4 hm0 = data_hm4[hm_off4 + i4];
+        const vec4 hm1 = data_hm4[hm_off4 + i4 + 1u];
+
+        const float g_sg = subgroupAdd(dot(wg0, hm0) + dot(wg1, hm1));
+        if (lane == 0u) {
+            s_dot[sg_id] = g_sg;
+        }
+    } else if (tid == 0u) {
+        s_dot[0] = data_gval[wg_off];
+    }
+    if (tid < HC) {
+        const float pv = data_p[p_off + tid];
+        post_s[tid] = gate_scale_out / (1.0f + exp(-(pv * gate_scale_in)));
+    }
+
+    const vec4 moe0   = data_moe4[moe_off4 + i4];
+    const vec4 moe1   = data_moe4[moe_off4 + i4 + 1u];
+    const vec4 shexp0 = data_shexp4[shexp_off4 + i4];
+    const vec4 shexp1 = data_shexp4[shexp_off4 + i4 + 1u];
+
+    vec4 r0[HC];
+    vec4 r1[HC];
+    [[unroll]] for (uint s = 0u; s < HC; ++s) {
+        r0[s] = data_r4[r_off4 + s * r_nb1_4 + i4];
+        r1[s] = data_r4[r_off4 + s * r_nb1_4 + i4 + 1u];
+    }
+
+    barrier();
+
+    float g_tot = 0.0f;
+    if (HAS_GATE_MM != 0u) {
+        [[unroll]] for (uint s = 0u; s < MAX_SG; ++s) {
+            g_tot += s_dot[s];
+        }
+    } else {
+        g_tot = s_dot[0];
+    }
+    const float shexp_sig = 1.0f / (1.0f + exp(-g_tot));
+
+    const vec4 f0 = fma(shexp0, vec4(shexp_sig), moe0);
+    const vec4 f1 = fma(shexp1, vec4(shexp_sig), moe1);
+
+    [[unroll]] for (uint s = 0u; s < HC; ++s) {
+        const vec4 ps = vec4(post_s[s]);
+        data_d4[d_off4 + s * d_nb1_4 + i4]      = fma(f0, ps, r0[s]);
+        data_d4[d_off4 + s * d_nb1_4 + i4 + 1u] = fma(f1, ps, r1[s]);
+    }
+}

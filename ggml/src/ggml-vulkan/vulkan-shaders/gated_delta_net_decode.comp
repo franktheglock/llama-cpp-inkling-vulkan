@@ -1,0 +1,81 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fused single-token decode GDN recurrence (S_V == 128, n_tokens == 1, n_seqs == 1, wave32):
+//   - Computes beta = sigmoid(beta_raw) and g = exp(softplus(alpha_raw + ssm_dt) * ssm_a)
+//   - Applies L2 norm to q and k in registers (1 / max(sqrt(sum(x^2)), eps))
+//   - Updates recurrent state [128, 128, H] in-place using coalesced vec4 loads/stores
+//   - Writes attn_output [128, H]
+// Replaces SIGMOID(beta) + ADD(dt) + SOFTPLUS + MUL(ssm_a) + L2_NORM(qk) + GATED_DELTA_NET + CPY(state).
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint H;
+    uint neq1;
+    uint q_off4;
+    uint k_off4;
+    uint v_off;
+    uint beta_off;
+    uint alpha_off;
+    uint sin_off4;
+    uint sout_off4;
+    uint d_off;
+    float scale;
+    float eps_l2;
+};
+
+layout(binding = 0, std430) readonly  buffer QKV4  { vec4  data_qk4[];   };
+layout(binding = 1, std430) readonly  buffer VBuf  { float data_v[];     };
+layout(binding = 2, std430) readonly  buffer BABuf { float data_ba[];    };
+layout(binding = 3, std430) readonly  buffer DTBuf { float data_dt[];    };
+layout(binding = 4, std430) readonly  buffer ABuf  { float data_a[];     };
+layout(binding = 5, std430) readonly  buffer SIn4  { vec4  data_sin4[];  };
+layout(binding = 6, std430) writeonly buffer SOut4 { vec4  data_sout4[]; };
+layout(binding = 7, std430) writeonly buffer Dst   { float data_dst[];   };
+
+void main() {
+    const uint head_id = gl_WorkGroupID.x;
+    const uint col     = gl_WorkGroupID.y; // 0..127
+    const uint lane    = gl_LocalInvocationID.x; // 0..31 (forced wave32)
+
+    const uint iq1 = head_id % neq1;
+
+    // 1. Beta and decay gate per head
+    const float beta_val = 1.0f / (1.0f + exp(-data_ba[beta_off + head_id]));
+    const float ab       = data_ba[alpha_off + head_id] + data_dt[head_id];
+    const float sp       = (ab <= 20.0f) ? log(1.0f + exp(ab)) : ab;
+    const float g_val    = exp(sp * data_a[head_id]);
+
+    // 2. Load q, k (4 elements/lane = 128 elements/wave) and L2-normalize in registers
+    vec4 q_vec = data_qk4[q_off4 + iq1 * 32u + lane];
+    vec4 k_vec = data_qk4[k_off4 + iq1 * 32u + lane];
+
+    const float q_ss = subgroupAdd(dot(q_vec, q_vec));
+    const float k_ss = subgroupAdd(dot(k_vec, k_vec));
+    q_vec *= (1.0f / max(sqrt(q_ss), eps_l2));
+    k_vec *= (1.0f / max(sqrt(k_ss), eps_l2));
+
+    // 3. Load state column [128] (4 elements/lane, 1 coalesced vec4 load)
+    const uint st_idx = (head_id * 128u + col) * 32u + lane;
+    vec4 s_vec = data_sin4[sin_off4 + st_idx];
+
+    const float v_val = data_v[v_off + head_id * 128u + col];
+
+    // 4. Delta rule update
+    const float kv_col    = subgroupAdd(g_val * dot(s_vec, k_vec));
+    const float delta_col = (v_val - kv_col) * beta_val;
+
+    s_vec = fma(vec4(g_val), s_vec, k_vec * delta_col);
+
+    // 5. Write updated state directly back to recurrent cache + write attention output
+    data_sout4[sout_off4 + st_idx] = s_vec;
+
+    const float attn_col = subgroupAdd(dot(s_vec, q_vec));
+    if (lane == 0u) {
+        data_dst[d_off + head_id * 128u + col] = attn_col * scale;
+    }
+}

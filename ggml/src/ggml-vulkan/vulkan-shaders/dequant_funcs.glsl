@@ -16,8 +16,12 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
                 data_a[a_offset + ib + 2], data_a[a_offset + ib + 3]);
 }
 vec4 dequantize4_2aligned(uint ib, uint iqs, uint a_offset) {
+#if defined(A_TYPEV4)
+    return data_a_v4[(a_offset + ib) / 4];
+#else
     return vec4(data_a[a_offset + ib    ], data_a[a_offset + ib + 1],
                 data_a[a_offset + ib + 2], data_a[a_offset + ib + 3]);
+#endif
 }
 
 #endif

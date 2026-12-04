@@ -315,6 +315,9 @@ public:
     // ggml_gated_delta_net(K=1) reconstruction per replay step) -- must match for valid reuse,
     // same as head/rs_z above.
     uint32_t replay_len = 0;
+
+    // the states are read from the cache, see llama_memory_recurrent_context::get_rs_in_place
+    bool rs_in_place = false;
 };
 
 class llm_graph_input_cross_embd : public llm_graph_input_i {
@@ -1412,7 +1415,8 @@ struct llm_graph_context {
             ggml_tensor * s,
                 int32_t   state_size,
                 int32_t   n_seqs,
-            const llm_graph_get_rows_fn & get_state_rows = ggml_get_rows) const;
+            const llm_graph_get_rows_fn & get_state_rows = ggml_get_rows,
+                   bool   allow_in_place = false) const;
 
     ggml_tensor * build_rwkv_token_shift_load(
         llm_graph_input_rs * inp,

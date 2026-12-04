@@ -2011,6 +2011,39 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
     }
 
+    // qwen4exp: every hc mixer scales its merged down|inject product by 1/hc. that product is linear in the
+    // normed stream, and the stream mean that hc_pre takes is too, so fold the 1/hc into the F32 norm gamma
+    // once here instead of a SCALE per mixer per token. only when every gamma sits in a writable device buffer
+    if (arch == LLM_ARCH_QWEN4EXP && hparams.dsv4_hc_mult > 0 && getenv("QWEN4_NO_PRESCALE") == nullptr) {
+        std::vector<ggml_tensor *> norms;
+        bool ok = true;
+        for (auto & layer : layers) {
+            if (layer.hc_attn_down_inject && layer.hc_attn_norm) { norms.push_back(layer.hc_attn_norm); }
+            if (layer.hc_ffn_down_inject  && layer.hc_ffn_norm)  { norms.push_back(layer.hc_ffn_norm);  }
+        }
+        for (ggml_tensor * t : norms) {
+            ok = ok && t->type == GGML_TYPE_F32 && t->buffer && !ggml_backend_buffer_is_host(t->buffer);
+        }
+        if (!ok || norms.empty()) {
+            LLAMA_LOG_INFO("%s: qwen4exp: hc mixer norms not prescaled (%zu norms, ok = %d, buf = %s)\n", __func__, norms.size(), ok,
+                    norms.empty() || !norms[0]->buffer ? "none" : ggml_backend_buffer_name(norms[0]->buffer));
+        }
+        if (ok && !norms.empty()) {
+            const float s = 1.0f / (float) hparams.dsv4_hc_mult;
+            std::vector<float> buf;
+            for (ggml_tensor * t : norms) {
+                buf.resize(ggml_nelements(t));
+                ggml_backend_tensor_get(t, buf.data(), 0, ggml_nbytes(t));
+                for (float & v : buf) {
+                    v *= s;
+                }
+                ggml_backend_tensor_set(t, buf.data(), 0, ggml_nbytes(t));
+            }
+            hc_norm_prescaled = true;
+            LLAMA_LOG_INFO("%s: qwen4exp: folded 1/%u into %zu hc mixer norms\n", __func__, hparams.dsv4_hc_mult, norms.size());
+        }
+    }
+
     // inkling2: stack the projections that read the same input into one matrix per layer, so decode runs one
     // large mat-vec instead of up to five small ones (same type, rows are independent: a byte concatenation)
     if (arch == LLM_ARCH_INKLING2 && getenv("INKLING_NO_MERGE") == nullptr) {
@@ -2820,10 +2853,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             {
                 // The MTP head is dense-attention only on hybrid Qwen3-Next/3.5/3.6, so use a plain
                 // attention KV cache for the MTP context instead of the hybrid wrapper.
+                // qwen4exp is not in this list: its MTP graph reads the hybrid_idx inputs (QSA indexer).
                 const bool mtp_on_hybrid_qwen =
                     params.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
-                    (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE ||
-                     arch == LLM_ARCH_QWEN4EXP);
+                    (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE);
 
                 if (llm_arch_is_recurrent(arch)) {
                     res = new llama_memory_recurrent(
@@ -2868,6 +2901,15 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             filter_idx = [&](uint32_t il) {
                                 return il < hparams.n_layer() && !hparams.is_recr(il);
                             };
+                        }
+
+                        // the MTP draft context holds the MTP block alone: its attention and indexer, no recurrent layer
+                        if (arch == LLM_ARCH_QWEN4EXP && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+                            filter_attn = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                            filter_recr = [&](uint32_t)    { return false; };
+                            if (filter_idx) {
+                                filter_idx = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                            }
                         }
                     }
 

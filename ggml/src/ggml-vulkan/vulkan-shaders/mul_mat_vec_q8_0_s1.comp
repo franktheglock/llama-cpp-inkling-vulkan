@@ -1,0 +1,138 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#ifdef USE_Q8_1
+#extension GL_EXT_integer_dot_product : require
+#endif
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#include "types.glsl"
+
+#define MAT_VEC_FUSION_FLAGS_BIAS0 0x1u
+#define MAT_VEC_FUSION_FLAGS_BIAS1 0x2u
+
+// Lean zero-LDS, zero-barrier wave32 32-bit coalesced Q8_0 mat-vec (n == 1, K % 64 == 0).
+// Two consecutive Q8_0 blocks (64 elements) = 68 bytes = 17 uint32_t (4-byte aligned).
+// The F32 path (!USE_Q8_1) reads F32 activations directly with exact FP32 dot products,
+// eliminating both the quantize_q8_1 dispatch and its prealloc_y pipeline barriers.
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint NUM_ROWS = 1;
+
+layout(push_constant) uniform parameter
+{
+    uint ncols;
+    uint stride_a;
+    uint stride_b;
+    uint stride_d;
+
+    uint batch_stride_a;
+    uint batch_stride_b;
+    uint batch_stride_d;
+
+    uint fusion_flags;
+
+    uint base_work_group_y;
+    uint ne02;
+    uint ne12;
+    uint broadcast2;
+    uint broadcast3;
+} p;
+
+layout(binding = 0) readonly  buffer A32 { uint32_t       data_a32[]; };
+#ifdef USE_Q8_1
+layout(binding = 1) readonly  buffer B   { block_q8_1_x4  data_b[];   };
+#else
+layout(binding = 1) readonly  buffer BV4 { vec4           data_b_v4[];};
+#endif
+layout(binding = 2) writeonly buffer D   { float          data_d[];   };
+layout(binding = 3) readonly  buffer F0  { float          data_f0[];  };
+layout(binding = 4) readonly  buffer F1  { float          data_f1[];  };
+
+void main() {
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+    if (first_row >= p.stride_d) {
+        return;
+    }
+
+    const uint lane      = gl_SubgroupInvocationID; // 0..31 (forced wave32)
+    const uint l         = lane & 7u;               // 0..7 within 2-block pair
+    const uint base_lane = lane & ~7u;
+    const uint next_lane = base_lane | ((l + 1u) & 7u);
+    const uint d_lane    = base_lane | (l & 4u);
+
+    const uint n_pairs = p.ncols >> 6u; // K / 64
+    const uint row_u32 = n_pairs * 17u;
+
+    float acc[NUM_ROWS];
+    [[unroll]] for (uint n = 0u; n < NUM_ROWS; ++n) {
+        acc[n] = 0.0f;
+    }
+
+    for (uint pi = lane >> 3u; pi < n_pairs; pi += 4u) {
+#ifdef USE_Q8_1
+        const uint b_outer = pi >> 1u;
+        const uint b_inner = ((pi & 1u) << 1u) | (l >> 2u);
+        const uint b_qs    = (l & 3u) * 2u;
+        const float b_d    = float(data_b[b_outer].ds[b_inner].x);
+        const int32_t bq0  = data_b[b_outer].qs[b_inner * 8u + b_qs];
+        const int32_t bq1  = data_b[b_outer].qs[b_inner * 8u + b_qs + 1u];
+#else
+        const uint bx_idx = pi * 16u + l * 2u;
+        const vec4 bx0 = data_b_v4[bx_idx];
+        const vec4 bx1 = data_b_v4[bx_idx + 1u];
+#endif
+
+        uint v0[NUM_ROWS], v1[NUM_ROWS], v2[NUM_ROWS];
+        [[unroll]] for (uint n = 0u; n < NUM_ROWS; ++n) {
+            const uint row = min(first_row + n, p.stride_d - 1u);
+            const uint a_base = row * row_u32 + pi * 17u;
+            v0[n] = data_a32[a_base + l * 2u];
+            v1[n] = data_a32[a_base + l * 2u + 1u];
+            v2[n] = (l == 7u) ? data_a32[a_base + 16u] : 0u;
+        }
+        [[unroll]] for (uint n = 0u; n < NUM_ROWS; ++n) {
+            const uint next_v0 = subgroupShuffle(v0[n], next_lane);
+            const uint d_word  = subgroupShuffle(v0[n], d_lane);
+
+            const uint q0 = (l < 4u) ? ((v0[n] >> 16u) | (v1[n] << 16u)) : v1[n];
+            const uint q1 = (l < 4u) ? ((v1[n] >> 16u) | (next_v0 << 16u)) : ((l == 7u) ? v2[n] : next_v0);
+            const float d = (l < 4u) ? unpackHalf2x16(d_word).x : unpackHalf2x16(d_word).y;
+
+#ifdef USE_Q8_1
+            const int32_t s = dotPacked4x8EXT(int32_t(q0), bq0) + dotPacked4x8EXT(int32_t(q1), bq1);
+            acc[n] = fma(float(s) * d, b_d, acc[n]);
+#else
+            const vec4 fq0 = vec4(unpack8(int32_t(q0)));
+            const vec4 fq1 = vec4(unpack8(int32_t(q1)));
+            acc[n] = fma(dot(bx0, fq0) + dot(bx1, fq1), d, acc[n]);
+#endif
+        }
+    }
+
+    [[unroll]] for (uint n = 0u; n < NUM_ROWS; ++n) {
+        acc[n] = subgroupAdd(acc[n]);
+    }
+
+    if (lane == 0u) {
+        [[unroll]] for (uint n = 0u; n < NUM_ROWS; ++n) {
+            const uint row = first_row + n;
+            if (row < p.stride_d) {
+                float sum = acc[n];
+                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0u) {
+                    sum += data_f0[row];
+                }
+                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0u) {
+                    sum += data_f1[row];
+                }
+                data_d[row] = sum;
+            }
+        }
+    }
+}

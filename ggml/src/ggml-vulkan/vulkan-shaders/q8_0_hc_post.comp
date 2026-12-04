@@ -1,0 +1,161 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#ifdef USE_Q8_1
+#extension GL_EXT_integer_dot_product : require
+#endif
+
+#include "types.glsl"
+
+// Fused Q8_0 mat-vec + DSV4_HC_POST (single-token decode, K % 64 == 0, hc == 4, gated, nocomb):
+//   xv        = dot(W[row], x)
+//   post[s]   = gate_scale_out * sigmoid(gate_scale_in * inject[s])
+//   dst[row,s]= xv * post[s] + resid[row,s]
+// Replaces MUL_MAT(q8_0 [4096, 2048]) + DSV4_HC_POST([2048, 4]) across all attention layers.
+// Uses lean zero-LDS 32-bit coalesced Q8_0 pair loader (matching mul_mat_vec_q8_0_fast) for max
+// RDNA2 occupancy, fusing the 4-stream gated residual epilogue directly into the final write.
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint WG_SIZE  = 128;
+layout(constant_id = 1) const uint NUM_ROWS = 2;
+
+layout(push_constant) uniform parameter
+{
+    uint ncols;      // K, multiple of 64
+    uint nrows;      // M (2048)
+    uint w_off4;     // uvec4 offset into W (w_off32 = w_off4 * 4)
+    uint x_off4;     // vec4 offset into X (or 0 for Q8_1)
+    uint r_off;      // float offset into RESID
+    uint p_off;      // float offset into POST
+    uint d_off;      // float offset into DST
+    uint nbr1;       // RESID stream stride (elements)
+    uint nbd1;       // DST stream stride (elements)
+    float gate_scale_in;
+    float gate_scale_out;
+} p;
+
+layout(binding = 0, std430) readonly  buffer A32   { uint32_t      data_a32[];  };
+#ifdef USE_Q8_1
+layout(binding = 1, std430) readonly  buffer B     { block_q8_1_x4 data_b[];    };
+#else
+layout(binding = 1, std430) readonly  buffer BV4   { vec4          data_b_v4[]; };
+#endif
+layout(binding = 2, std430) readonly  buffer RESID { float         data_r[];    };
+layout(binding = 3, std430) readonly  buffer POST  { float         data_p[];    };
+layout(binding = 4, std430) writeonly buffer DST   { float         data_d[];    };
+
+shared float s_red[NUM_ROWS][8]; // up to 8 wave32s (WG_SIZE <= 256)
+shared float post_s[4];
+
+void main() {
+    const uint first_row = NUM_ROWS * gl_WorkGroupID.x;
+    if (first_row >= p.nrows) {
+        return;
+    }
+
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint lane = gl_SubgroupInvocationID; // 0..31 (forced wave32)
+    const uint l    = lane & 7u;               // 0..7 within 2-block pair
+    const uint base_lane = lane & ~7u;
+    const uint next_lane = base_lane | ((l + 1u) & 7u);
+    const uint d_lane    = base_lane | (l & 4u);
+
+    const uint n_pairs     = p.ncols >> 6u;    // K / 64
+    const uint row_u32     = n_pairs * 17u;    // uint32_t per row
+    const uint pair_stride = WG_SIZE >> 3u;
+    const uint w_off32     = p.w_off4 << 2u;
+
+    float acc[NUM_ROWS];
+    [[unroll]] for (uint n = 0u; n < NUM_ROWS; ++n) {
+        acc[n] = 0.0f;
+    }
+
+    for (uint pi = tid >> 3u; pi < n_pairs; pi += pair_stride) {
+#ifdef USE_Q8_1
+        const uint b_outer = pi >> 1u;
+        const uint b_inner = ((pi & 1u) << 1u) | (l >> 2u);
+        const uint b_qs    = (l & 3u) * 2u;
+        const float b_d    = float(data_b[b_outer].ds[b_inner].x);
+        const int32_t bq0  = data_b[b_outer].qs[b_inner * 8u + b_qs];
+        const int32_t bq1  = data_b[b_outer].qs[b_inner * 8u + b_qs + 1u];
+#else
+        const uint bx_idx = p.x_off4 + pi * 16u + l * 2u;
+        const vec4 bx0 = data_b_v4[bx_idx];
+        const vec4 bx1 = data_b_v4[bx_idx + 1u];
+#endif
+
+        uint v0[NUM_ROWS], v1[NUM_ROWS], v2[NUM_ROWS];
+        [[unroll]] for (uint n = 0u; n < NUM_ROWS; ++n) {
+            const uint row = min(first_row + n, p.nrows - 1u);
+            const uint a_base = w_off32 + row * row_u32 + pi * 17u;
+            v0[n] = data_a32[a_base + l * 2u];
+            v1[n] = data_a32[a_base + l * 2u + 1u];
+            v2[n] = (l == 7u) ? data_a32[a_base + 16u] : 0u;
+        }
+        [[unroll]] for (uint n = 0u; n < NUM_ROWS; ++n) {
+            const uint next_v0 = subgroupShuffle(v0[n], next_lane);
+            const uint d_word  = subgroupShuffle(v0[n], d_lane);
+
+            const uint q0 = (l < 4u) ? ((v0[n] >> 16u) | (v1[n] << 16u)) : v1[n];
+            const uint q1 = (l < 4u) ? ((v1[n] >> 16u) | (next_v0 << 16u)) : ((l == 7u) ? v2[n] : next_v0);
+            const float d = (l < 4u) ? unpackHalf2x16(d_word).x : unpackHalf2x16(d_word).y;
+
+#ifdef USE_Q8_1
+            const int32_t s = dotPacked4x8EXT(int32_t(q0), bq0) + dotPacked4x8EXT(int32_t(q1), bq1);
+            acc[n] = fma(float(s) * d, b_d, acc[n]);
+#else
+            const vec4 fq0 = vec4(unpack8(int32_t(q0)));
+            const vec4 fq1 = vec4(unpack8(int32_t(q1)));
+            acc[n] = fma(dot(bx0, fq0) + dot(bx1, fq1), d, acc[n]);
+#endif
+        }
+    }
+
+    [[unroll]] for (uint n = 0u; n < NUM_ROWS; ++n) {
+        acc[n] = subgroupAdd(acc[n]);
+    }
+
+    if (WG_SIZE > 32u) {
+        if (lane == 0u) {
+            [[unroll]] for (uint n = 0u; n < NUM_ROWS; ++n) {
+                s_red[n][gl_SubgroupID] = acc[n];
+            }
+        }
+        if (tid < 4u) {
+            const float pv = data_p[p.p_off + tid];
+            post_s[tid] = p.gate_scale_out / (1.0f + exp(-(pv * p.gate_scale_in)));
+        }
+        barrier();
+        if (tid < 4u) {
+            const float ps = post_s[tid];
+            [[unroll]] for (uint n = 0u; n < NUM_ROWS; ++n) {
+                const uint row = first_row + n;
+                if (row < p.nrows) {
+                    float sum = 0.0f;
+                    [[unroll]] for (uint s = 0u; s < WG_SIZE / 32u; ++s) {
+                        sum += s_red[n][s];
+                    }
+                    data_d[p.d_off + row + tid * p.nbd1] = fma(sum, ps, data_r[p.r_off + row + tid * p.nbr1]);
+                }
+            }
+        }
+    } else {
+        if (lane < 4u) {
+            const float pv = data_p[p.p_off + lane];
+            const float ps = p.gate_scale_out / (1.0f + exp(-(pv * p.gate_scale_in)));
+            [[unroll]] for (uint n = 0u; n < NUM_ROWS; ++n) {
+                const uint row = first_row + n;
+                if (row < p.nrows) {
+                    data_d[p.d_off + row + lane * p.nbd1] = fma(acc[n], ps, data_r[p.r_off + row + lane * p.nbr1]);
+                }
+            }
+        }
+    }
+}

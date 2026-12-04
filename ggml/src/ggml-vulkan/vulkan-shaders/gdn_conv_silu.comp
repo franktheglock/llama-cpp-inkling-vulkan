@@ -1,0 +1,47 @@
+#version 450
+
+// Fused single-token GDN 1D depthwise conv (kernel_size == 4) + SiLU + in-place state shift:
+//   y[c]      = silu(s0*k0 + s1*k1 + s2*k2 + x[c]*k3)
+//   state'[c] = (s1, s2, x[c])
+// Replaces CONCAT + SSM_CONV + SILU + CPY(conv_state) for n_tokens == 1, n_seqs == 1.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint n_channels;
+    uint x_off;
+    uint sin_off;
+    uint sout_off;
+    uint d_off;
+};
+
+layout(binding = 0, std430) readonly  buffer X    { float data_x[];    };
+layout(binding = 1, std430) readonly  buffer SIN  { float data_sin[];  };
+layout(binding = 2, std430) readonly  buffer KERN { float data_k[];    };
+layout(binding = 3, std430) writeonly buffer D    { float data_d[];    };
+layout(binding = 4, std430) writeonly buffer SOUT { float data_sout[]; };
+
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    if (c >= n_channels) {
+        return;
+    }
+
+    const uint si = sin_off  + c * 3u;
+    const uint so = sout_off + c * 3u;
+    const uint kb = c * 4u;
+
+    const float s0 = data_sin[si + 0u];
+    const float s1 = data_sin[si + 1u];
+    const float s2 = data_sin[si + 2u];
+    const float x  = data_x[x_off + c];
+
+    const float sum = fma(s0, data_k[kb + 0u],
+                      fma(s1, data_k[kb + 1u],
+                      fma(s2, data_k[kb + 2u], x * data_k[kb + 3u])));
+
+    data_d[d_off + c] = sum / (1.0f + exp(-sum));
+    data_sout[so + 0u] = s1;
+    data_sout[so + 1u] = s2;
+    data_sout[so + 2u] = x;
+}
