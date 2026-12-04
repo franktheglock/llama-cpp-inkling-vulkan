@@ -2908,6 +2908,15 @@ extern "C" {
             struct ggml_tensor  * x,
             struct ggml_tensor  * weights);
 
+    // hc_pre with a per-element gate (Qwen4): gate [n_embd, hc, n_tokens]
+    //   result[i, t] = scale*sum_h x[i, h, t]*sigmoid(gate[i, h, t])
+    //
+    GGML_API struct ggml_tensor * ggml_dsv4_hc_pre_gated(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * gate,
+            float                 scale);
+
     // hc_post: x [n_embd, n_tokens], residual [n_embd, hc, n_tokens], post [hc, n_tokens], comb [dst_hc, src_hc, n_tokens]
     //          -> [n_embd, hc, n_tokens]
     //   result[i, h, t] = x[i, t] * post[h, t] + sum_src residual[i, src, t] * comb[h, src, t]
@@ -2918,6 +2927,19 @@ extern "C" {
             struct ggml_tensor  * residual,
             struct ggml_tensor  * post,
             struct ggml_tensor  * comb);
+
+    // hc_post with the post weights given as raw logits (Qwen4):
+    //   post[h, t] = scale_out*sigmoid(scale_in*post_logits[h, t])
+    // comb == NULL uses the identity: result[i, h, t] = x[i, t]*post[h, t] + residual[i, h, t]
+    //
+    GGML_API struct ggml_tensor * ggml_dsv4_hc_post_gated(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * residual,
+            struct ggml_tensor  * post_logits,
+            struct ggml_tensor  * comb,
+            float                 scale_in,
+            float                 scale_out);
 
     // custom operators
 

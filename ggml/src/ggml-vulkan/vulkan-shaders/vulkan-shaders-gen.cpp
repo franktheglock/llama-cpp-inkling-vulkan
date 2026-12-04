@@ -1291,6 +1291,9 @@ void process_shaders() {
 
     string_to_spv("ssm_conv_f32", "ssm_conv.comp", {{"A_TYPE", "float"}});
 
+    string_to_spv("dsv4_hc_pre_f32",  "dsv4_hc_pre.comp",  {});
+    string_to_spv("dsv4_hc_post_f32", "dsv4_hc_post.comp", {});
+
     string_to_spv("topk_moe_f32", "topk_moe.comp", {});
 
     // LFM2 single-token decode fusion kernels

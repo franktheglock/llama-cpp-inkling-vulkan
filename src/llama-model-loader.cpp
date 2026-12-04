@@ -1154,7 +1154,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             LLAMA_LOG_WARN("model has unused tensor %s (size = %zu bytes) -- ignoring\n", tn.str().c_str(), nbytes);
 
             size_data -= nbytes;
-            n_created++;
+            n_created++; if (getenv("LLAMA_DBG_TENSORS")) fprintf(stderr, "DBGT %s\n", tn.str().c_str());
 
             return nullptr;
         }
@@ -1361,7 +1361,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     if (duplicated) {
         size_data += ggml_nbytes(&t_meta);
     } else {
-        n_created++;
+        n_created++; if (getenv("LLAMA_DBG_TENSORS")) fprintf(stderr, "DBGT %s\n", ggml_get_name(&t_meta));
     }
 
     return tensor;

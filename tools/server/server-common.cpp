@@ -1086,12 +1086,42 @@ json oaicompat_chat_params_parse(
         throw std::invalid_argument("invalid type for \"enable_thinking\" (expected boolean, got string)");
     }
 
-    // Parse also the OAI "reasoning_effort": "none" specific value
-    if (body.contains("reasoning_effort")) {
-        auto reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
-        if (reasoning_effort == "none") {
-            inputs.enable_thinking = false;
-        } // other reasoning_effort values are model-specific and not yet handled
+    // Parse the OAI "reasoning_effort" field; "none" (or "off") disables reasoning.
+    // Templates that take a reasoning_effort variable (e.g. Qwen4: xhigh/high/low/off) get the level forwarded.
+    {
+        const std::string tmpl_src = common_chat_templates_source(opt.tmpls.get());
+        const bool tmpl_has_effort = tmpl_src.find("reasoning_effort") != std::string::npos;
+        // only forward levels the template names, so e.g. "medium" never trips a template's raise_exception
+        auto tmpl_knows_level = [&](const std::string & lvl) {
+            return tmpl_has_effort && (tmpl_src.find("'" + lvl + "'") != std::string::npos ||
+                                       tmpl_src.find("\"" + lvl + "\"") != std::string::npos);
+        };
+
+        std::string reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
+        const bool from_body = !reasoning_effort.empty();
+        if (!from_body) {
+            // a kwarg-only effort ("chat_template_kwargs": {"reasoning_effort": "off"}) must also
+            // turn thinking off, or templates that validate the pair reject enable_thinking=true + off
+            auto kw = json_value(inputs.chat_template_kwargs, "reasoning_effort", std::string(""));
+            if (kw.size() >= 2 && kw.front() == '"' && kw.back() == '"') {
+                reasoning_effort = kw.substr(1, kw.size() - 2);
+            }
+        }
+
+        if (reasoning_effort == "none" || reasoning_effort == "off") {
+            if (from_body || enable_thinking_kwarg.empty()) {
+                inputs.enable_thinking = false;
+            }
+            if (from_body) {
+                if (tmpl_knows_level(reasoning_effort)) {
+                    inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
+                } else {
+                    inputs.chat_template_kwargs.erase("reasoning_effort");
+                }
+            }
+        } else if (from_body && tmpl_knows_level(reasoning_effort)) {
+            inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
+        }
     }
 
     inputs.force_pure_content = opt.force_pure_content;
