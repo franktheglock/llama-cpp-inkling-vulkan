@@ -1,7 +1,7 @@
-# llama.cpp — Inkling 2 Mini on Vulkan
+# llama.cpp — Inkling 2 Mini and Qwen4 on Vulkan
 
 > **This fork** is based on [TheTom/llama-cpp-turboquant](https://github.com/TheTom/llama-cpp-turboquant) and adds
-> fast **Inkling 2 Mini** inference on the **Vulkan** backend. It was developed and tested on an
+> fast **Inkling 2 Mini** and **Qwen4-35B-A3B** inference on the **Vulkan** backend. It was developed and tested on an
 > **AMD Radeon Pro V620 (32 GB, RDNA2, RADV)**. Everything below the next horizontal rule is the stock llama.cpp README.
 
 ## What this fork adds
@@ -65,6 +65,47 @@ Tips:
 Known slow spots:
 - The NVFP4 MoE prefill kernels.
 - Flash attention in the global layers at very long context.
+
+## Qwen4-35B-A3B
+
+This fork also runs **Qwen4-35B-A3B** (`qwen4exp`) on Vulkan. The architecture has 40 layers: 30 Gated DeltaNet layers and 10 sparse-attention (QSA) layers, plus hyper-connections, a per-layer token embedding (PLE) and one MTP layer.
+
+What was added for it:
+- **The upstream graph**, ported from #33626, including the QSA k-pool lightning indexer.
+- **Fused Vulkan decode kernels.** These cover the Q8_0 dense weights (attention, DeltaNet projections, shared experts, hyper-connections) and include fused shared-expert gate/up, hyper-connection up/down + RMS norm, GDN conv+SiLU, GDN decode, indexer decode, and `rms_norm * sigmoid * mul`.
+- **PLE row prefetch.** The 11.5 GB per-layer embedding stays on the CPU (mmapped). The rows each batch needs are prefetched with `MADV_WILLNEED`, which avoids serial page faults during prefill.
+- **A tiled transposed-CONCAT shader**, ported from upstream.
+- **MTP fixes.** The draft context gets a KV-only memory for the nextn layer, and rejected drafts can roll back. MTP works but is not faster than plain decode yet, so it is off in the example below.
+
+### Performance (Radeon Pro V620, Qwen4-35B-A3B-UD-Q4_K_XL, q8_0/q8_0 KV)
+
+| | Speed |
+|---|---|
+| Decode (`llama-bench` tg128) | ~92 t/s |
+| Decode through `llama-server` (262k ctx, mmproj loaded) | ~84 t/s |
+| Prefill pp512 / pp2048 / pp8192 (`-b 8192 -ub 1024`) | ~1320 / 1590 / 1515 t/s |
+
+The model, the F16 mmproj and a 262k q8_0 KV cache use about 27.8 GB of VRAM. The whole KV cache fits in VRAM up to about 352k context. Each extra 256k of context needs about 4.5 GB.
+
+### Run
+
+```bash
+./build/bin/llama-server \
+  -m Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+  --mmproj mmproj-F16.gguf \
+  -ot per_layer_token_embd=CPU \
+  -c 262144 -b 8192 -ub 1024 \
+  -ctk q8_0 -ctv q8_0 -fa on -ngl 99 \
+  --parallel 1 --reasoning on
+```
+
+Notes:
+- **Keep `-ot per_layer_token_embd=CPU`.** The PLE table is too large to keep in VRAM next to the model.
+- **Prefill speed depends on page cache.** It is fastest when enough system RAM is free to hold the PLE shard in the page cache.
+- **Decode and batched numerics differ slightly** (KLD ~0.05, the same as upstream). Greedy outputs can therefore differ between batch sizes or with MTP on.
+- **`GGML_VK_DISABLE_LFM2_FUSION=1`** turns off the fused decode path for comparison. Decode drops to ~82 t/s.
+
+Known gaps compared with upstream prefill: MoE `MUL_MAT_ID` for K-quants, f32 mat-vec, and RMS_NORM_MUL.
 
 ---
 
